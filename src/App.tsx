@@ -14,14 +14,6 @@ import { EngineeringBackground } from './components/EngineeringBackground';
 import { UserConstraints, GenerationReport, DEFAULT_CONSTRAINTS } from './engine/types';
 import { generateDocument } from './engine/pipeline';
 import { warmUpPdfService } from './services/pdfConverter';
-import { MaintenancePage } from './components/MaintenancePage';
-
-// Flag to put the production website under maintenance mode while allowing localhost to work normally
-export const IS_MAINTENANCE_MODE =
-  typeof window !== 'undefined'
-    ? !['localhost', '127.0.0.1'].includes(window.location.hostname) &&
-      !window.location.search.includes('bypass=true')
-    : false;
 
 type AppStage = 1 | 2 | 3;
 
@@ -408,14 +400,6 @@ function AppContent() {
 }
 
 export default function App() {
-  if (IS_MAINTENANCE_MODE) {
-    return (
-      <ThemeProvider>
-        <MaintenancePage />
-      </ThemeProvider>
-    );
-  }
-
   return (
     <ThemeProvider>
       <ToastProvider>
