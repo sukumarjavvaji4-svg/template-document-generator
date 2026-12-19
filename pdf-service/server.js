@@ -25,14 +25,15 @@ app.post('/api/convert-pdf', async (req, res) => {
   const tmpDir = os.tmpdir();
   const tempDocxPath = path.join(tmpDir, `doc_${uniqueId}.docx`);
   const tempPdfPath = path.join(tmpDir, `doc_${uniqueId}.pdf`);
+  const loProfileDir = path.join(tmpDir, `lo_profile_${uniqueId}`);
 
   try {
     // Write incoming DOCX to temp file
     fs.writeFileSync(tempDocxPath, req.body);
 
-    // Run LibreOffice in headless mode
-    // libreoffice --headless --convert-to pdf --outdir <dir> <file>
+    // Run LibreOffice in headless mode with an isolated profile so concurrent requests never lock/collide
     await execFileAsync('libreoffice', [
+      `-env:UserInstallation=file://${loProfileDir}`,
       '--headless',
       '--nologo',
       '--nodefault',
@@ -40,7 +41,7 @@ app.post('/api/convert-pdf', async (req, res) => {
       '--convert-to', 'pdf',
       '--outdir', tmpDir,
       tempDocxPath
-    ], { timeout: 30000 });
+    ], { timeout: 60000 });
 
     if (fs.existsSync(tempPdfPath)) {
       const pdfBuffer = fs.readFileSync(tempPdfPath);
@@ -55,9 +56,10 @@ app.post('/api/convert-pdf', async (req, res) => {
     console.error('PDF Conversion Error:', error);
     res.status(503).json({ error: 'PDF conversion failed. Your Word document was generated successfully, but PDF conversion is currently unavailable.' });
   } finally {
-    // Clean up temporary files
+    // Clean up temporary files and isolated LibreOffice profile
     try { if (fs.existsSync(tempDocxPath)) fs.unlinkSync(tempDocxPath); } catch (e) {}
     try { if (fs.existsSync(tempPdfPath)) fs.unlinkSync(tempPdfPath); } catch (e) {}
+    try { if (fs.existsSync(loProfileDir)) fs.rmSync(loProfileDir, { recursive: true, force: true }); } catch (e) {}
   }
 });
 

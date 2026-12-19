@@ -127,11 +127,53 @@ export async function prepareDocxForLibreOfficePdf(blob: Blob): Promise<Blob> {
       return blob;
     }
 
-    const headerFiles = Object.keys(zip.files).filter(
-      (name) => /^word\/header\d*\.xml$/i.test(name) && !zip.files[name].dir
-    );
-    if (headerFiles.length === 0) {
+    const hasEvenAndOdd = settingsXml.includes('<w:evenAndOddHeaders');
+
+    // Parse word/_rels/document.xml.rels so we target exact header/footer parts for the section
+    const relsXml = await zip.file('word/_rels/document.xml.rels')?.async('string') ?? '';
+    const relTargetById = new Map<string, string>();
+    for (const m of relsXml.matchAll(/<Relationship\b[^>]*>/g)) {
+      const id = readStrAttr(m[0], 'Id');
+      const target = readStrAttr(m[0], 'Target');
+      if (id && target) {
+        const clean = target.replace(/^\/+/, '').replace(/^word\//i, '');
+        relTargetById.set(id, `word/${clean}`);
+      }
+    }
+
+    const headerPaths = new Set<string>();
+    let hasEvenHeaderRef = false;
+    for (const m of lastSectPr.matchAll(/<w:headerReference\b[^>]*\/?>/g)) {
+      const type = readStrAttr(m[0], 'w:type') ?? 'default';
+      const rId = readStrAttr(m[0], 'r:id');
+      if (type === 'even') hasEvenHeaderRef = true;
+      if (rId && relTargetById.has(rId)) {
+        const p = relTargetById.get(rId)!;
+        if (zip.file(p)) headerPaths.add(p);
+      }
+    }
+    if (headerPaths.size === 0) {
+      for (const name of Object.keys(zip.files)) {
+        if (/^word\/header\d*\.xml$/i.test(name) && !zip.files[name].dir) {
+          headerPaths.add(name);
+        }
+      }
+    }
+    if (headerPaths.size === 0) {
       return blob;
+    }
+
+    // Collect even-page footer path when two-sided mode has NO even header
+    const evenFooterPaths = new Set<string>();
+    if (hasEvenAndOdd && !hasEvenHeaderRef) {
+      for (const m of lastSectPr.matchAll(/<w:footerReference\b[^>]*\/?>/g)) {
+        const type = readStrAttr(m[0], 'w:type') ?? 'default';
+        const rId = readStrAttr(m[0], 'r:id');
+        if (type === 'even' && rId && relTargetById.has(rId)) {
+          const p = relTargetById.get(rId)!;
+          if (zip.file(p)) evenFooterPaths.add(p);
+        }
+      }
     }
 
     const pgSzTag = /<w:pgSz\b[^>]*\/?>/.exec(lastSectPr)?.[0] ?? '';
@@ -197,7 +239,35 @@ export async function prepareDocxForLibreOfficePdf(blob: Blob): Promise<Blob> {
     let modifiedAnyHeader = false;
     let docPrCounter = 990001;
 
-    for (const hPath of headerFiles) {
+    const buildBorderRuns = (topPt: number): string => {
+      const outerRect = buildPageBorderAnchorXml(
+        docPrCounter++,
+        'PdfBorderOuter',
+        outerLeftPt + outerStrokePt / 2,
+        topPt + outerStrokePt / 2,
+        outerRightPt - outerLeftPt - outerStrokePt,
+        outerBottomPt - topPt - outerStrokePt,
+        outerStrokePt,
+        borderColor
+      );
+      if (!isCompound) return outerRect;
+      const inset = outerStrokePt + gapPt;
+      return (
+        outerRect +
+        buildPageBorderAnchorXml(
+          docPrCounter++,
+          'PdfBorderInner',
+          outerLeftPt + inset + innerStrokePt / 2,
+          topPt + inset + innerStrokePt / 2,
+          outerRightPt - outerLeftPt - 2 * inset - innerStrokePt,
+          outerBottomPt - topPt - 2 * inset - innerStrokePt,
+          innerStrokePt,
+          borderColor
+        )
+      );
+    };
+
+    for (const hPath of headerPaths) {
       let hXml = await zip.file(hPath)?.async('string');
       if (!hXml || !hXml.includes('</w:hdr>')) continue;
 
@@ -215,17 +285,17 @@ export async function prepareDocxForLibreOfficePdf(blob: Blob): Promise<Blob> {
         topMarPt - topSpacePt - outerStrokePt - gapPt - innerStrokePt
       );
 
-      // Clamp overflowing header table width so LibreOffice (Liberation fonts) never clips past the border
-      const hdrTblWMatch = /<w:tblW\b[^>]*\bw:w="(\d+)"[^>]*\bw:type="dxa"[^>]*\/>/.exec(hXml);
-      if (hdrTblWMatch) {
-        const origTblW = parseInt(hdrTblWMatch[1], 10);
+      // Clamp overflowing header table width (attribute-order independent) so LibreOffice never clips past the border
+      const hdrTblWMatch = /<w:tblW\b[^>]*\/?>/.exec(hXml);
+      if (hdrTblWMatch && (readStrAttr(hdrTblWMatch[0], 'w:type') ?? 'dxa') === 'dxa') {
+        const origTblW = readIntAttr(hdrTblWMatch[0], 'w:w', 0);
         if (origTblW > contentWidthTwips) {
           const scale = contentWidthTwips / origTblW;
           hXml = hXml.replace(hdrTblWMatch[0], `<w:tblW w:w="${contentWidthTwips}" w:type="dxa"/>`);
 
-          const colMatches = Array.from(hXml.matchAll(/<w:gridCol\b[^>]*\bw:w="(\d+)"[^>]*\/>/g));
+          const colMatches = Array.from(hXml.matchAll(/<w:gridCol\b[^>]*\/?>/g));
           if (colMatches.length > 0) {
-            const origCols = colMatches.map((m) => parseInt(m[1], 10));
+            const origCols = colMatches.map((m) => readIntAttr(m[0], 'w:w', 0));
             const newCols = origCols.map((w) => Math.max(180, Math.round(w * scale)));
             const diff = contentWidthTwips - newCols.reduce((a, b) => a + b, 0);
             newCols[newCols.length - 1] = Math.max(180, newCols[newCols.length - 1] + diff);
@@ -234,12 +304,13 @@ export async function prepareDocxForLibreOfficePdf(blob: Blob): Promise<Blob> {
             origCols.forEach((orig, idx) => colWidthMap.set(orig, newCols[idx]));
 
             let gi = 0;
-            hXml = hXml.replace(/<w:gridCol\b[^>]*\bw:w="\d+"[^>]*\/>/g, () => {
+            hXml = hXml.replace(/<w:gridCol\b[^>]*\/?>/g, () => {
               const w = newCols[gi++] ?? 180;
               return `<w:gridCol w:w="${w}"/>`;
             });
-            hXml = hXml.replace(/<w:tcW\b[^>]*\bw:w="(\d+)"[^>]*\bw:type="dxa"[^>]*\/>/g, (tag, wStr) => {
-              const mapped = colWidthMap.get(parseInt(wStr, 10));
+            hXml = hXml.replace(/<w:tcW\b[^>]*\/?>/g, (tag) => {
+              if ((readStrAttr(tag, 'w:type') ?? 'dxa') !== 'dxa') return tag;
+              const mapped = colWidthMap.get(readIntAttr(tag, 'w:w', -1));
               if (mapped === undefined) return tag;
               return `<w:tcW w:w="${mapped}" w:type="dxa"/>`;
             });
@@ -254,41 +325,39 @@ export async function prepareDocxForLibreOfficePdf(blob: Blob): Promise<Blob> {
         }
       }
 
-      const outerRect = buildPageBorderAnchorXml(
-        docPrCounter++,
-        'PdfBorderOuter',
-        outerLeftPt + outerStrokePt / 2,
-        outerTopPt + outerStrokePt / 2,
-        outerRightPt - outerLeftPt - outerStrokePt,
-        outerBottomPt - outerTopPt - outerStrokePt,
-        outerStrokePt,
-        borderColor
-      );
-
-      let borderRuns = outerRect;
-      if (isCompound) {
-        const inset = outerStrokePt + gapPt;
-        borderRuns += buildPageBorderAnchorXml(
-          docPrCounter++,
-          'PdfBorderInner',
-          outerLeftPt + inset + innerStrokePt / 2,
-          outerTopPt + inset + innerStrokePt / 2,
-          outerRightPt - outerLeftPt - 2 * inset - innerStrokePt,
-          outerBottomPt - outerTopPt - 2 * inset - innerStrokePt,
-          innerStrokePt,
-          borderColor
-        );
-      }
-
-      const closeIdx = hXml.lastIndexOf('</w:p></w:hdr>');
-      if (closeIdx >= 0) {
-        hXml = hXml.slice(0, closeIdx) + borderRuns + hXml.slice(closeIdx);
+      const borderRuns = buildBorderRuns(outerTopPt);
+      const closeMatch = /<\/w:p>\s*<\/w:hdr>/.exec(hXml);
+      if (closeMatch) {
+        hXml = hXml.slice(0, closeMatch.index) + borderRuns + hXml.slice(closeMatch.index);
       } else {
         const hdrClose = hXml.lastIndexOf('</w:hdr>');
         hXml = hXml.slice(0, hdrClose) + `<w:p>${borderRuns}</w:p>` + hXml.slice(hdrClose);
       }
 
       zip.file(hPath, hXml);
+      modifiedAnyHeader = true;
+    }
+
+    // Two-sided mode: even pages have NO header XML, only the even footer.
+    // Inject a full-height border (starting from the top margin) into the even footer so even pages keep borders.
+    const evenOuterTopPt = Math.max(
+      4,
+      topMarPt - topSpacePt - outerStrokePt - gapPt - innerStrokePt
+    );
+    for (const fPath of evenFooterPaths) {
+      let fXml = await zip.file(fPath)?.async('string');
+      if (!fXml || !fXml.includes('</w:ftr>')) continue;
+
+      const borderRuns = buildBorderRuns(evenOuterTopPt);
+      const closeMatch = /<\/w:p>\s*<\/w:ftr>/.exec(fXml);
+      if (closeMatch) {
+        fXml = fXml.slice(0, closeMatch.index) + borderRuns + fXml.slice(closeMatch.index);
+      } else {
+        const ftrClose = fXml.lastIndexOf('</w:ftr>');
+        fXml = fXml.slice(0, ftrClose) + `<w:p>${borderRuns}</w:p>` + fXml.slice(ftrClose);
+      }
+
+      zip.file(fPath, fXml);
       modifiedAnyHeader = true;
     }
 
@@ -503,7 +572,28 @@ export function warmUpPdfService(): void {
  * - On Live Website: calls the dedicated Render LibreOffice service directly (bypassing Vercel proxy timeouts).
  * - Fallback: relative proxy endpoint.
  */
-export async function fetchHighFidelityPdf(
+// Deduplicate concurrent PDF conversion requests for the same DOCX Blob
+// (prevents Preview + Download PDF from sending colliding LibreOffice requests).
+const inFlightPdfRequests = new WeakMap<Blob, Promise<Blob | null>>();
+
+export function fetchHighFidelityPdf(
+  blob: Blob,
+  onStatusChange?: (status: string) => void,
+  timeoutMs = 55000
+): Promise<Blob | null> {
+  const existing = inFlightPdfRequests.get(blob);
+  if (existing) {
+    return existing;
+  }
+
+  const promise = _fetchHighFidelityPdfInternal(blob, onStatusChange, timeoutMs).finally(() => {
+    inFlightPdfRequests.delete(blob);
+  });
+  inFlightPdfRequests.set(blob, promise);
+  return promise;
+}
+
+async function _fetchHighFidelityPdfInternal(
   blob: Blob,
   onStatusChange?: (status: string) => void,
   timeoutMs = 55000
@@ -517,16 +607,19 @@ export async function fetchHighFidelityPdf(
       onStatusChange?.('Converting with local Word engine...');
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), Math.min(timeoutMs, 25000));
-      const res = await fetch('/api/convert-pdf', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/octet-stream' },
-        body: blob,
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
-      if (res.ok) {
-        const pdfBlob = await res.blob();
-        if (await isValidPdfBlob(pdfBlob)) return pdfBlob;
+      try {
+        const res = await fetch('/api/convert-pdf', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: blob,
+          signal: controller.signal,
+        });
+        if (res.ok) {
+          const pdfBlob = await res.blob();
+          if (await isValidPdfBlob(pdfBlob)) return pdfBlob;
+        }
+      } finally {
+        clearTimeout(timer);
       }
     } catch (e) {
       console.warn('Local Word COM conversion unavailable:', e);
@@ -535,37 +628,53 @@ export async function fetchHighFidelityPdf(
 
   // Strategy 2 (Web / Production): Call the dedicated LibreOffice cloud service directly
   // Direct HTTPS call avoids Vercel 10s gateway proxy timeouts and preserves full Word layout.
-  // Prepare a PDF-only copy so LibreOffice places page borders cleanly below the header.
+  // Prepare a PDF-only copy so LibreOffice places page borders cleanly below the header
+  // (and on even pages in two-sided mode). Send raw bytes so Content-Type stays octet-stream.
   const libreOfficeBlob = await prepareDocxForLibreOfficePdf(blob);
+  const libreOfficeBytes = new Uint8Array(await libreOfficeBlob.arrayBuffer());
   const RENDER_DIRECT_URL = 'https://template-document-generator.onrender.com/api/convert-pdf';
-  try {
-    onStatusChange?.('Connecting to Word conversion engine...');
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const maxAttempts = 2;
 
-    // Realistic milestone feedback while document converts
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const controller = new AbortController();
+    const attemptTimeout = Math.max(timeoutMs, 55000);
+    const timer = setTimeout(() => controller.abort(), attemptTimeout);
     const t1 = setTimeout(() => onStatusChange?.('Formatting Microsoft Word layout...'), 3500);
     const t2 = setTimeout(() => onStatusChange?.('Rendering tables, borders & styling...'), 12000);
     const t3 = setTimeout(() => onStatusChange?.('Finalizing PDF document...'), 22000);
 
-    const res = await fetch(RENDER_DIRECT_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/octet-stream' },
-      body: libreOfficeBlob,
-      signal: controller.signal,
-    });
+    try {
+      onStatusChange?.(
+        attempt === 1
+          ? 'Connecting to Word conversion engine...'
+          : 'Waking conversion engine and retrying...'
+      );
 
-    clearTimeout(timer);
-    clearTimeout(t1);
-    clearTimeout(t2);
-    clearTimeout(t3);
+      const res = await fetch(RENDER_DIRECT_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: libreOfficeBytes,
+        signal: controller.signal,
+      });
 
-    if (res.ok) {
-      const pdfBlob = await res.blob();
-      if (await isValidPdfBlob(pdfBlob)) return pdfBlob;
+      if (res.ok) {
+        const pdfBlob = await res.blob();
+        if (await isValidPdfBlob(pdfBlob)) return pdfBlob;
+      } else {
+        console.warn(`Direct cloud conversion returned HTTP ${res.status} (attempt ${attempt}/${maxAttempts})`);
+      }
+    } catch (e) {
+      console.warn(`Direct cloud conversion unavailable or timed out (attempt ${attempt}/${maxAttempts}):`, e);
+    } finally {
+      clearTimeout(timer);
+      clearTimeout(t1);
+      clearTimeout(t2);
+      clearTimeout(t3);
     }
-  } catch (e) {
-    console.warn('Direct cloud conversion unavailable or timed out:', e);
+
+    if (attempt < maxAttempts) {
+      await new Promise((r) => setTimeout(r, 1500));
+    }
   }
 
   // Strategy 3: Relative Vercel proxy fallback
@@ -574,16 +683,19 @@ export async function fetchHighFidelityPdf(
       onStatusChange?.('Connecting via proxy...');
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 15000);
-      const res = await fetch('/api/convert-pdf', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/octet-stream' },
-        body: libreOfficeBlob,
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
-      if (res.ok) {
-        const pdfBlob = await res.blob();
-        if (await isValidPdfBlob(pdfBlob)) return pdfBlob;
+      try {
+        const res = await fetch('/api/convert-pdf', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: libreOfficeBytes,
+          signal: controller.signal,
+        });
+        if (res.ok) {
+          const pdfBlob = await res.blob();
+          if (await isValidPdfBlob(pdfBlob)) return pdfBlob;
+        }
+      } finally {
+        clearTimeout(timer);
       }
     } catch (e) {
       console.warn('Proxy conversion unavailable:', e);
