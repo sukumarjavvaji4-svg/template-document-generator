@@ -1,6 +1,320 @@
 import { jsPDF } from 'jspdf';
 import html2canvas from 'html2canvas';
 import { renderAsync } from 'docx-preview';
+import JSZip from 'jszip';
+
+const EMU_PER_PT = 12700;
+const TWIPS_PER_PT = 20;
+
+function readIntAttr(tag: string, name: string, fallback: number): number {
+  const m = new RegExp(`\\b${name}="(-?\\d+)"`).exec(tag);
+  return m ? parseInt(m[1], 10) : fallback;
+}
+
+function readStrAttr(tag: string, name: string): string | null {
+  const m = new RegExp(`\\b${name}="([^"]*)"`).exec(tag);
+  return m ? m[1] : null;
+}
+
+function buildPageBorderAnchorXml(
+  docPrId: number,
+  name: string,
+  xPt: number,
+  yPt: number,
+  wPt: number,
+  hPt: number,
+  strokePt: number,
+  hexColor: string
+): string {
+  const x = Math.round(xPt * EMU_PER_PT);
+  const y = Math.round(yPt * EMU_PER_PT);
+  const w = Math.max(1, Math.round(wPt * EMU_PER_PT));
+  const h = Math.max(1, Math.round(hPt * EMU_PER_PT));
+  const ln = Math.max(1, Math.round(strokePt * EMU_PER_PT));
+  const color = /^[0-9a-fA-F]{6}$/.test(hexColor) ? hexColor.toUpperCase() : '000000';
+
+  return (
+    `<w:r><w:rPr><w:noProof/></w:rPr><w:drawing>` +
+    `<wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" ` +
+    `relativeHeight="0" behindDoc="1" locked="0" layoutInCell="0" allowOverlap="1" ` +
+    `xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">` +
+    `<wp:simplePos x="0" y="0"/>` +
+    `<wp:positionH relativeFrom="page"><wp:posOffset>${x}</wp:posOffset></wp:positionH>` +
+    `<wp:positionV relativeFrom="page"><wp:posOffset>${y}</wp:posOffset></wp:positionV>` +
+    `<wp:extent cx="${w}" cy="${h}"/>` +
+    `<wp:effectExtent l="0" t="0" r="0" b="0"/>` +
+    `<wp:wrapNone/>` +
+    `<wp:docPr id="${docPrId}" name="${name}"/>` +
+    `<wp:cNvGraphicFramePr/>` +
+    `<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">` +
+    `<a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">` +
+    `<wps:wsp xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">` +
+    `<wps:cNvSpPr/>` +
+    `<wps:spPr>` +
+    `<a:xfrm><a:off x="0" y="0"/><a:ext cx="${w}" cy="${h}"/></a:xfrm>` +
+    `<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>` +
+    `<a:noFill/>` +
+    `<a:ln w="${ln}"><a:solidFill><a:srgbClr val="${color}"/></a:solidFill></a:ln>` +
+    `</wps:spPr>` +
+    `<wps:bodyPr/>` +
+    `</wps:wsp>` +
+    `</a:graphicData>` +
+    `</a:graphic>` +
+    `</wp:anchor>` +
+    `</w:drawing></w:r>`
+  );
+}
+
+/**
+ * LibreOffice ignores <w:bordersDoNotSurroundHeader/> and draws <w:pgBorders>
+ * around the header (and lets wide header tables cross the right border).
+ *
+ * This creates a PDF-export-only copy of the DOCX blob — NEVER modifying the
+ * user's downloadable Final.docx — that removes <w:pgBorders> and draws the
+ * equivalent border frame behind the page starting cleanly below the header,
+ * while clamping overflowing header tables to the printable width.
+ */
+export async function prepareDocxForLibreOfficePdf(blob: Blob): Promise<Blob> {
+  try {
+    const zip = await JSZip.loadAsync(await blob.arrayBuffer());
+
+    const settingsXml = await zip.file('word/settings.xml')?.async('string');
+    if (!settingsXml || !settingsXml.includes('<w:bordersDoNotSurroundHeader')) {
+      return blob;
+    }
+
+    const docXml = await zip.file('word/document.xml')?.async('string');
+    if (!docXml || !docXml.includes('<w:pgBorders')) {
+      return blob;
+    }
+
+    const sectPrMatches = docXml.match(/<w:sectPr\b[^>]*>[\s\S]*?<\/w:sectPr>/g);
+    if (!sectPrMatches || sectPrMatches.length === 0) {
+      return blob;
+    }
+
+    const lastSectPr = sectPrMatches[sectPrMatches.length - 1];
+    const pgBordersMatch = /<w:pgBorders\b([^>]*)>([\s\S]*?)<\/w:pgBorders>/.exec(lastSectPr);
+    if (!pgBordersMatch) {
+      return blob;
+    }
+
+    const borderAttrs = pgBordersMatch[1];
+    const borderInner = pgBordersMatch[2];
+    const offsetFrom = readStrAttr(borderAttrs, 'w:offsetFrom') ?? 'text';
+    if (offsetFrom === 'page') {
+      return blob;
+    }
+
+    const readSide = (side: 'top' | 'left' | 'bottom' | 'right') => {
+      const m = new RegExp(`<w:${side}\\b[^>]*\\/>`).exec(borderInner);
+      if (!m) return null;
+      const val = readStrAttr(m[0], 'w:val') ?? 'none';
+      if (val === 'none' || val === 'nil') return null;
+      return {
+        val,
+        sz: readIntAttr(m[0], 'w:sz', 12),
+        spacePt: readIntAttr(m[0], 'w:space', 0),
+        color: readStrAttr(m[0], 'w:color') ?? 'auto',
+      };
+    };
+
+    const topSide = readSide('top');
+    const leftSide = readSide('left');
+    const bottomSide = readSide('bottom');
+    const rightSide = readSide('right');
+    if (!topSide && !leftSide && !bottomSide && !rightSide) {
+      return blob;
+    }
+
+    const headerFiles = Object.keys(zip.files).filter(
+      (name) => /^word\/header\d*\.xml$/i.test(name) && !zip.files[name].dir
+    );
+    if (headerFiles.length === 0) {
+      return blob;
+    }
+
+    const pgSzTag = /<w:pgSz\b[^>]*\/?>/.exec(lastSectPr)?.[0] ?? '';
+    const pgMarTag = /<w:pgMar\b[^>]*\/?>/.exec(lastSectPr)?.[0] ?? '';
+
+    const pageWTwips = readIntAttr(pgSzTag, 'w:w', 11906);
+    const pageHTwips = readIntAttr(pgSzTag, 'w:h', 16838);
+    const leftMarTwips = readIntAttr(pgMarTag, 'w:left', 907);
+    const rightMarTwips = readIntAttr(pgMarTag, 'w:right', 907);
+    const topMarTwips = readIntAttr(pgMarTag, 'w:top', 907);
+    const bottomMarTwips = readIntAttr(pgMarTag, 'w:bottom', 284);
+    const headerDistTwips = readIntAttr(pgMarTag, 'w:header', 340);
+    const footerDistTwips = readIntAttr(pgMarTag, 'w:footer', 907);
+    const gutterTwips = readIntAttr(pgMarTag, 'w:gutter', 0);
+
+    const contentWidthTwips = Math.max(1440, pageWTwips - leftMarTwips - rightMarTwips - gutterTwips);
+    const pageWPt = pageWTwips / TWIPS_PER_PT;
+    const pageHPt = pageHTwips / TWIPS_PER_PT;
+    const leftMarPt = (leftMarTwips + gutterTwips) / TWIPS_PER_PT;
+    const rightMarPt = rightMarTwips / TWIPS_PER_PT;
+    const topMarPt = topMarTwips / TWIPS_PER_PT;
+    const bottomMarPt = bottomMarTwips / TWIPS_PER_PT;
+    const headerDistPt = headerDistTwips / TWIPS_PER_PT;
+    const footerDistPt = footerDistTwips / TWIPS_PER_PT;
+
+    // Detect footer page-anchored image (e.g. VNR VJIET semicircle page-number notch)
+    const footerFiles = Object.keys(zip.files).filter(
+      (name) => /^word\/footer\d*\.xml$/i.test(name) && !zip.files[name].dir
+    );
+    let footerAnchorTopPt: number | null = null;
+    for (const fPath of footerFiles) {
+      const fXml = await zip.file(fPath)?.async('string');
+      if (!fXml) continue;
+      const matches = fXml.matchAll(/<wp:positionV\b[^>]*relativeFrom="page"[^>]*>[\s\S]*?<wp:posOffset>(-?\d+)<\/wp:posOffset>/g);
+      for (const m of matches) {
+        const yPt = parseInt(m[1], 10) / EMU_PER_PT;
+        if (yPt > pageHPt * 0.7 && (footerAnchorTopPt === null || yPt < footerAnchorTopPt)) {
+          footerAnchorTopPt = yPt;
+        }
+      }
+    }
+
+    const refSide = topSide ?? leftSide ?? rightSide ?? bottomSide!;
+    const isCompound = /thinThick|thickThin|double|triple/i.test(refSide.val);
+    const outerStrokePt = Math.max(0.75, Math.min(3.5, Math.round((refSide.sz / 8) * 100) / 100));
+    const gapPt = isCompound ? 1.44 : 0;
+    const innerStrokePt = isCompound ? 1.44 : 0;
+    const borderColor = refSide.color === 'auto' ? '000000' : refSide.color;
+
+    const leftSpacePt = leftSide?.spacePt ?? 0;
+    const rightSpacePt = rightSide?.spacePt ?? 0;
+    const topSpacePt = topSide?.spacePt ?? 0;
+    const bottomSpacePt = bottomSide?.spacePt ?? 0;
+
+    const innerLeftPt = Math.max(0, leftMarPt - leftSpacePt);
+    const innerRightPt = Math.min(pageWPt, pageWPt - rightMarPt + rightSpacePt);
+    const outerLeftPt = Math.max(0, innerLeftPt - innerStrokePt - gapPt - outerStrokePt);
+    const outerRightPt = Math.min(pageWPt, innerRightPt + innerStrokePt + gapPt + outerStrokePt);
+    const outerBottomPt = footerAnchorTopPt !== null
+      ? Math.min(pageHPt - 4, footerAnchorTopPt + 2.2)
+      : Math.min(pageHPt - 4, pageHPt - Math.max(bottomMarPt, footerDistPt) + bottomSpacePt);
+
+    let modifiedAnyHeader = false;
+    let docPrCounter = 990001;
+
+    for (const hPath of headerFiles) {
+      let hXml = await zip.file(hPath)?.async('string');
+      if (!hXml || !hXml.includes('</w:hdr>')) continue;
+
+      // Measure header height from row heights
+      const trHeights = Array.from(hXml.matchAll(/<w:trHeight\b[^>]*\bw:val="(\d+)"/g)).map(
+        (m) => parseInt(m[1], 10) / TWIPS_PER_PT
+      );
+      const headerContentHeightPt = trHeights.reduce((a, b) => a + b, 0);
+      const headerBottomPt = headerContentHeightPt > 0
+        ? headerDistPt + headerContentHeightPt
+        : Math.max(topMarPt, headerDistPt + 24);
+
+      const outerTopPt = Math.max(
+        headerBottomPt + 1.28,
+        topMarPt - topSpacePt - outerStrokePt - gapPt - innerStrokePt
+      );
+
+      // Clamp overflowing header table width so LibreOffice (Liberation fonts) never clips past the border
+      const hdrTblWMatch = /<w:tblW\b[^>]*\bw:w="(\d+)"[^>]*\bw:type="dxa"[^>]*\/>/.exec(hXml);
+      if (hdrTblWMatch) {
+        const origTblW = parseInt(hdrTblWMatch[1], 10);
+        if (origTblW > contentWidthTwips) {
+          const scale = contentWidthTwips / origTblW;
+          hXml = hXml.replace(hdrTblWMatch[0], `<w:tblW w:w="${contentWidthTwips}" w:type="dxa"/>`);
+
+          const colMatches = Array.from(hXml.matchAll(/<w:gridCol\b[^>]*\bw:w="(\d+)"[^>]*\/>/g));
+          if (colMatches.length > 0) {
+            const origCols = colMatches.map((m) => parseInt(m[1], 10));
+            const newCols = origCols.map((w) => Math.max(180, Math.round(w * scale)));
+            const diff = contentWidthTwips - newCols.reduce((a, b) => a + b, 0);
+            newCols[newCols.length - 1] = Math.max(180, newCols[newCols.length - 1] + diff);
+
+            const colWidthMap = new Map<number, number>();
+            origCols.forEach((orig, idx) => colWidthMap.set(orig, newCols[idx]));
+
+            let gi = 0;
+            hXml = hXml.replace(/<w:gridCol\b[^>]*\bw:w="\d+"[^>]*\/>/g, () => {
+              const w = newCols[gi++] ?? 180;
+              return `<w:gridCol w:w="${w}"/>`;
+            });
+            hXml = hXml.replace(/<w:tcW\b[^>]*\bw:w="(\d+)"[^>]*\bw:type="dxa"[^>]*\/>/g, (tag, wStr) => {
+              const mapped = colWidthMap.get(parseInt(wStr, 10));
+              if (mapped === undefined) return tag;
+              return `<w:tcW w:w="${mapped}" w:type="dxa"/>`;
+            });
+          }
+
+          // Slightly scale body-sized header runs (< 20pt) so Liberation metrics fit without wrapping
+          hXml = hXml.replace(/(<w:sz(?:Cs)?\s+w:val=")(\d+)(")/g, (m, pre, valStr, suf) => {
+            const val = parseInt(valStr, 10);
+            if (val >= 40) return m;
+            return `${pre}${Math.max(16, Math.round(val * 0.85))}${suf}`;
+          });
+        }
+      }
+
+      const outerRect = buildPageBorderAnchorXml(
+        docPrCounter++,
+        'PdfBorderOuter',
+        outerLeftPt + outerStrokePt / 2,
+        outerTopPt + outerStrokePt / 2,
+        outerRightPt - outerLeftPt - outerStrokePt,
+        outerBottomPt - outerTopPt - outerStrokePt,
+        outerStrokePt,
+        borderColor
+      );
+
+      let borderRuns = outerRect;
+      if (isCompound) {
+        const inset = outerStrokePt + gapPt;
+        borderRuns += buildPageBorderAnchorXml(
+          docPrCounter++,
+          'PdfBorderInner',
+          outerLeftPt + inset + innerStrokePt / 2,
+          outerTopPt + inset + innerStrokePt / 2,
+          outerRightPt - outerLeftPt - 2 * inset - innerStrokePt,
+          outerBottomPt - outerTopPt - 2 * inset - innerStrokePt,
+          innerStrokePt,
+          borderColor
+        );
+      }
+
+      const closeIdx = hXml.lastIndexOf('</w:p></w:hdr>');
+      if (closeIdx >= 0) {
+        hXml = hXml.slice(0, closeIdx) + borderRuns + hXml.slice(closeIdx);
+      } else {
+        const hdrClose = hXml.lastIndexOf('</w:hdr>');
+        hXml = hXml.slice(0, hdrClose) + `<w:p>${borderRuns}</w:p>` + hXml.slice(hdrClose);
+      }
+
+      zip.file(hPath, hXml);
+      modifiedAnyHeader = true;
+    }
+
+    if (!modifiedAnyHeader) {
+      return blob;
+    }
+
+    // Remove <w:pgBorders> ONLY inside this temporary PDF-export copy
+    const updatedDocXml = docXml
+      .replace(/<w:pgBorders\b[^>]*>[\s\S]*?<\/w:pgBorders>/g, '')
+      .replace(/<w:pgBorders\b[^>]*\/>/g, '');
+    zip.file('word/document.xml', updatedDocXml);
+
+    const outBytes = await zip.generateAsync({
+      type: 'uint8array',
+      compression: 'DEFLATE',
+      compressionOptions: { level: 6 },
+    });
+    return new Blob([new Uint8Array(outBytes)], {
+      type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    });
+  } catch (err) {
+    console.warn('LibreOffice PDF border prep skipped:', err);
+    return blob;
+  }
+}
 
 /**
  * Converts a DOCX Blob to a high-fidelity multi-page A4 PDF Blob entirely in the browser.
@@ -221,6 +535,8 @@ export async function fetchHighFidelityPdf(
 
   // Strategy 2 (Web / Production): Call the dedicated LibreOffice cloud service directly
   // Direct HTTPS call avoids Vercel 10s gateway proxy timeouts and preserves full Word layout.
+  // Prepare a PDF-only copy so LibreOffice places page borders cleanly below the header.
+  const libreOfficeBlob = await prepareDocxForLibreOfficePdf(blob);
   const RENDER_DIRECT_URL = 'https://template-document-generator.onrender.com/api/convert-pdf';
   try {
     onStatusChange?.('Connecting to Word conversion engine...');
@@ -235,7 +551,7 @@ export async function fetchHighFidelityPdf(
     const res = await fetch(RENDER_DIRECT_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/octet-stream' },
-      body: blob,
+      body: libreOfficeBlob,
       signal: controller.signal,
     });
 
@@ -261,7 +577,7 @@ export async function fetchHighFidelityPdf(
       const res = await fetch('/api/convert-pdf', {
         method: 'POST',
         headers: { 'Content-Type': 'application/octet-stream' },
-        body: blob,
+        body: libreOfficeBlob,
         signal: controller.signal,
       });
       clearTimeout(timer);
