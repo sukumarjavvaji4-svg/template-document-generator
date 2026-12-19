@@ -5,6 +5,7 @@ import {
   RelEntry, ConstraintConflict, StrategyLogEntry,
 } from '../types';
 import { REL_TYPES } from '../utils/ooxml';
+import { computeContentBox, fitNodeToContentBox } from '../utils/layoutFit';
 import { ArchiveParser } from './ArchiveParser';
 
 // ─── Merge Planner ────────────────────────────────────────────────────────────
@@ -411,6 +412,18 @@ export class MergePlanner implements PipelineModule {
             xmlStr = xmlStr.replace(/<w:p\b([^>]*)>/, `<w:p$1><w:pPr><w:pStyle w:val="${remappedNormalId}"/></w:pPr>`);
           }
         }
+
+        // Adjust oversized images and tables to fit inside the active template layout's
+        // printable margins/borders BEFORE injecting into the template (handles zero-margin docs).
+        const activeLayoutXml = pattern.layouts[sectionIndex % pattern.length] || templateModel.documentSectPrXml;
+        const activeContentBox = computeContentBox(activeLayoutXml);
+        xmlStr = fitNodeToContentBox(xmlStr, node.kind, activeContentBox, {
+          fitImages: constraints.imageHandling !== 'preserve',
+          fitTables: constraints.tableHandling !== 'preserve',
+          maxImageWidthEmu: constraints.pageLimitEnabled ? constraints.maxImageWidthEmu : undefined,
+          maxImageHeightEmu: constraints.pageLimitEnabled ? constraints.maxImageHeightEmu : undefined,
+          minImageScale: 0.05,
+        });
 
         // Apply constraint transformations (string-level)
         xmlStr = this._applyConstraints(xmlStr, node.kind, constraints);
