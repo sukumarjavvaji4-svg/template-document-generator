@@ -20,7 +20,8 @@ Just choose **ONE-SIDED** or **TWO-SIDED**, upload your `.docx` file (or merge a
 3. **Click Generate Document** — Wait a few seconds while the app puts your content into the template and checks that the file is valid.
 4. **Preview and download** — Click **Preview Document** to check how it looks, **Download DOCX** to save `Final.docx`, or **Download PDF** if you also want a PDF copy. You can also open **Validation Report** to see any warnings or click **Start Over** to try another file.
 
-*(You can add a live demo link or screenshots right here later.)*
+<img width="1600" height="757" alt="WhatsApp Image 2026-12-19 at 11 51 49" src="https://github.com/user-attachments/assets/7ce9d9b5-53be-4c12-9971-c21be6d89611" />
+
 
 ---
 
