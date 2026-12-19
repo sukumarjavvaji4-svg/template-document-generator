@@ -129,27 +129,39 @@ export async function prepareDocxForLibreOfficePdf(blob: Blob): Promise<Blob> {
 
     const hasEvenAndOdd = settingsXml.includes('<w:evenAndOddHeaders');
 
-    // Parse word/_rels/document.xml.rels so we target exact header/footer parts for the section
-    const relsXml = await zip.file('word/_rels/document.xml.rels')?.async('string') ?? '';
+    // Parse word/_rels/document.xml.rels so we target exact header/footer parts across ALL sections
+    const relsPath = 'word/_rels/document.xml.rels';
+    let relsXml = await zip.file(relsPath)?.async('string') ?? '';
     const relTargetById = new Map<string, string>();
+    const existingRelIds = new Set<string>();
     for (const m of relsXml.matchAll(/<Relationship\b[^>]*>/g)) {
       const id = readStrAttr(m[0], 'Id');
       const target = readStrAttr(m[0], 'Target');
+      if (id) existingRelIds.add(id);
       if (id && target) {
         const clean = target.replace(/^\/+/, '').replace(/^word\//i, '');
         relTargetById.set(id, `word/${clean}`);
       }
     }
 
+    // Collect every referenced header XML across ALL <w:sectPr> blocks (not just lastSectPr),
+    // and check whether any section in even/odd mode lacks an explicit w:type="even" header.
     const headerPaths = new Set<string>();
-    let hasEvenHeaderRef = false;
-    for (const m of lastSectPr.matchAll(/<w:headerReference\b[^>]*\/?>/g)) {
-      const type = readStrAttr(m[0], 'w:type') ?? 'default';
-      const rId = readStrAttr(m[0], 'r:id');
-      if (type === 'even') hasEvenHeaderRef = true;
-      if (rId && relTargetById.has(rId)) {
-        const p = relTargetById.get(rId)!;
-        if (zip.file(p)) headerPaths.add(p);
+    let anySectMissingEvenHeader = false;
+    for (const sect of sectPrMatches) {
+      const sectHdrRefs = Array.from(sect.matchAll(/<w:headerReference\b[^>]*\/?>/g));
+      let sectHasEven = false;
+      for (const m of sectHdrRefs) {
+        const type = readStrAttr(m[0], 'w:type') ?? 'default';
+        const rId = readStrAttr(m[0], 'r:id');
+        if (type === 'even') sectHasEven = true;
+        if (rId && relTargetById.has(rId)) {
+          const p = relTargetById.get(rId)!;
+          if (zip.file(p)) headerPaths.add(p);
+        }
+      }
+      if (hasEvenAndOdd && sectHdrRefs.length > 0 && !sectHasEven) {
+        anySectMissingEvenHeader = true;
       }
     }
     if (headerPaths.size === 0) {
@@ -161,19 +173,6 @@ export async function prepareDocxForLibreOfficePdf(blob: Blob): Promise<Blob> {
     }
     if (headerPaths.size === 0) {
       return blob;
-    }
-
-    // Collect even-page footer path when two-sided mode has NO even header
-    const evenFooterPaths = new Set<string>();
-    if (hasEvenAndOdd && !hasEvenHeaderRef) {
-      for (const m of lastSectPr.matchAll(/<w:footerReference\b[^>]*\/?>/g)) {
-        const type = readStrAttr(m[0], 'w:type') ?? 'default';
-        const rId = readStrAttr(m[0], 'r:id');
-        if (type === 'even' && rId && relTargetById.has(rId)) {
-          const p = relTargetById.get(rId)!;
-          if (zip.file(p)) evenFooterPaths.add(p);
-        }
-      }
     }
 
     const pgSzTag = /<w:pgSz\b[^>]*\/?>/.exec(lastSectPr)?.[0] ?? '';
@@ -338,27 +337,61 @@ export async function prepareDocxForLibreOfficePdf(blob: Blob): Promise<Blob> {
       modifiedAnyHeader = true;
     }
 
-    // Two-sided mode: even pages have NO header XML, only the even footer.
-    // Inject a full-height border (starting from the top margin) into the even footer so even pages keep borders.
-    const evenOuterTopPt = Math.max(
-      4,
-      topMarPt - topSpacePt - outerStrokePt - gapPt - innerStrokePt
-    );
-    for (const fPath of evenFooterPaths) {
-      let fXml = await zip.file(fPath)?.async('string');
-      if (!fXml || !fXml.includes('</w:ftr>')) continue;
+    // Two-sided mode: NEVER inject borders into footer1.xml/footer2.xml because
+    // multi-section outputs can reuse the even footer XML as a default (odd-page) footer,
+    // which would draw the full-height even border straight across VNR VJIET on odd pages!
+    // Instead, create a dedicated empty even-page header part (word/headerPdfEven*.xml)
+    // and wire w:headerReference w:type="even" onto every section that lacks one.
+    let evenHdrRelId: string | null = null;
+    if (anySectMissingEvenHeader && relsXml.includes('</Relationships>')) {
+      const ctPath = '[Content_Types].xml';
+      const ctXml = await zip.file(ctPath)?.async('string') ?? '';
+      if (ctXml.includes('</Types>')) {
+        let evenHdrIdx = 1;
+        let evenHdrName = 'headerPdfEven.xml';
+        while (zip.file(`word/${evenHdrName}`)) {
+          evenHdrIdx++;
+          evenHdrName = `headerPdfEven${evenHdrIdx}.xml`;
+        }
 
-      const borderRuns = buildBorderRuns(evenOuterTopPt);
-      const closeMatch = /<\/w:p>\s*<\/w:ftr>/.exec(fXml);
-      if (closeMatch) {
-        fXml = fXml.slice(0, closeMatch.index) + borderRuns + fXml.slice(closeMatch.index);
-      } else {
-        const ftrClose = fXml.lastIndexOf('</w:ftr>');
-        fXml = fXml.slice(0, ftrClose) + `<w:p>${borderRuns}</w:p>` + fXml.slice(ftrClose);
+        let relIdx = 1;
+        let candidateRelId = 'rIdPdfEvenHdr';
+        while (existingRelIds.has(candidateRelId)) {
+          relIdx++;
+          candidateRelId = `rIdPdfEvenHdr${relIdx}`;
+        }
+        evenHdrRelId = candidateRelId;
+
+        const evenOuterTopPt = Math.max(
+          4,
+          topMarPt - topSpacePt - outerStrokePt - gapPt - innerStrokePt
+        );
+        const evenBorderRuns = buildBorderRuns(evenOuterTopPt);
+        const evenHdrXml =
+          `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+          `<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" ` +
+          `xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" ` +
+          `xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" ` +
+          `xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" ` +
+          `xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">` +
+          `<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/>` +
+          `<w:rPr><w:sz w:val="2"/><w:szCs w:val="2"/></w:rPr></w:pPr>${evenBorderRuns}</w:p></w:hdr>`;
+
+        zip.file(`word/${evenHdrName}`, evenHdrXml);
+
+        relsXml = relsXml.replace(
+          /<\/Relationships>/,
+          `<Relationship Id="${evenHdrRelId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="${evenHdrName}"/></Relationships>`
+        );
+        zip.file(relsPath, relsXml);
+
+        const updatedCtXml = ctXml.replace(
+          /<\/Types>/,
+          `<Override PartName="/word/${evenHdrName}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/></Types>`
+        );
+        zip.file(ctPath, updatedCtXml);
+        modifiedAnyHeader = true;
       }
-
-      zip.file(fPath, fXml);
-      modifiedAnyHeader = true;
     }
 
     if (!modifiedAnyHeader) {
@@ -366,9 +399,26 @@ export async function prepareDocxForLibreOfficePdf(blob: Blob): Promise<Blob> {
     }
 
     // Remove <w:pgBorders> ONLY inside this temporary PDF-export copy
-    const updatedDocXml = docXml
+    let updatedDocXml = docXml
       .replace(/<w:pgBorders\b[^>]*>[\s\S]*?<\/w:pgBorders>/g, '')
       .replace(/<w:pgBorders\b[^>]*\/>/g, '');
+
+    if (evenHdrRelId) {
+      updatedDocXml = updatedDocXml.replace(/<w:sectPr\b[^>]*>[\s\S]*?<\/w:sectPr>/g, (sect) => {
+        const hdrRefs = Array.from(sect.matchAll(/<w:headerReference\b[^>]*\/?>/g));
+        if (hdrRefs.length === 0) return sect;
+        const hasEven = hdrRefs.some((m) => (readStrAttr(m[0], 'w:type') ?? 'default') === 'even');
+        if (hasEven) return sect;
+        const lastHdr = hdrRefs[hdrRefs.length - 1];
+        const insertAt = (lastHdr.index ?? 0) + lastHdr[0].length;
+        return (
+          sect.slice(0, insertAt) +
+          `<w:headerReference w:type="even" r:id="${evenHdrRelId}"/>` +
+          sect.slice(insertAt)
+        );
+      });
+    }
+
     zip.file('word/document.xml', updatedDocXml);
 
     const outBytes = await zip.generateAsync({
@@ -637,7 +687,7 @@ async function _fetchHighFidelityPdfInternal(
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const controller = new AbortController();
-    const attemptTimeout = Math.max(timeoutMs, 55000);
+    const attemptTimeout = Math.max(timeoutMs, 85000);
     const timer = setTimeout(() => controller.abort(), attemptTimeout);
     const t1 = setTimeout(() => onStatusChange?.('Formatting Microsoft Word layout...'), 3500);
     const t2 = setTimeout(() => onStatusChange?.('Rendering tables, borders & styling...'), 12000);

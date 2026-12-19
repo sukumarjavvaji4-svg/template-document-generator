@@ -41,7 +41,7 @@ app.post('/api/convert-pdf', async (req, res) => {
       '--convert-to', 'pdf',
       '--outdir', tmpDir,
       tempDocxPath
-    ], { timeout: 60000 });
+    ], { timeout: 90000 });
 
     if (fs.existsSync(tempPdfPath)) {
       const pdfBuffer = fs.readFileSync(tempPdfPath);
